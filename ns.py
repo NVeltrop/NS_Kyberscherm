@@ -3,12 +3,19 @@ NS vertrektijden + posters + RSS/Media-RSS via een kleine webserver, voor de URL
 Ondersteunt 1 of 2 TV's (ook als videowall) die gesynchroniseerd hetzelfde tonen, en een
 aan/uit-schema per TV via het netwerk (Samsung MDC, poort 1515).
 
+Nieuw:
+  * Per RSS-feed kun je naast de feed-link ook zelf XML plakken/aanpassen (tabblad "RSS-feeds").
+  * Het scherm kan in vlakken worden opgedeeld (tabblad "Vlakken"), bijvoorbeeld links NS-tijden in
+    portretstand, rechtsboven posters en rechtsonder RSS-nieuws.
+
 Geen extra installaties nodig (alleen Python 3 met tkinter).
 Starten met GUI:       python ns_posters_server.py
 Zonder GUI (Pi/kiosk): python ns_posters_server.py --headless   (gebruikt opgeslagen instellingen)
 
 Adressen voor de URL Launcher van de TV('s):
   http://<ip>:<poort>/                  NS + posters (+ RSS als "meeroteren" aanstaat) afwisselend
+                                        (of de vlakken, als "Vlakken gebruiken" aanstaat)
+  http://<ip>:<poort>/?role=zones       altijd de vlakken-indeling
   http://<ip>:<poort>/?role=ns          alleen NS-tijden
   http://<ip>:<poort>/?role=posters     alleen posters
   http://<ip>:<poort>/?role=rss         alleen RSS-items
@@ -17,6 +24,7 @@ Schermstand per TV afwijkend van de instelling in de GUI? Voeg &orient=... toe, 
   http://<ip>:<poort>/?role=ns&orient=portrait_cw     (landscape, portrait, portrait_cw, portrait_ccw)
 """
 import email.utils
+import hashlib
 import html
 import json
 import mimetypes
@@ -35,12 +43,13 @@ from pathlib import Path
 SETTINGS_FILE = Path.home() / "ns_posters_server.json"
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 USER_AGENT = "Mozilla/5.0 (compatible; NS-Posters-Scherm/1.0)"
-ROLES = ("all", "ns", "posters", "rss", "content")
+ROLES = ("all", "ns", "posters", "rss", "content", "zones")
 
 # Indeling per RSS-feed (alles per feed apart in te stellen)
 IMAGE_POSITIONS = ("auto", "left", "right", "top", "bottom", "background", "none")
 FEED_DEFAULTS = {
     "url": "",
+    "xml": "",                  # eigen XML; als dit is ingevuld wordt deze XML gebruikt i.p.v. de link
     "enabled": True,
     "image_pos": "auto",        # auto = liggend links, staand boven; of left/right/top/bottom/background/none
     "image_size": 35,           # % van de breedte (links/rechts) of hoogte (boven/onder), 5-80
@@ -53,6 +62,26 @@ FEED_DEFAULTS = {
     "show_date": True,
 }
 
+# Vlakken (zones): elk vlak is een rechthoek in % van het scherm met een eigen inhoud
+MAX_ZONES = 4
+ZONE_CONTENT = ("ns", "posters", "rss", "content", "all")
+ZONE_DEFAULTS = {
+    "enabled": True,
+    "content": "posters",       # ns / posters / rss / content (posters+RSS) / all (NS+posters+RSS afwisselend)
+    "x": 0.0, "y": 0.0,         # linkerbovenhoek in % van het scherm
+    "w": 100.0, "h": 100.0,     # breedte en hoogte in % van het scherm
+    "scale": 100,               # tekstschaal in dit vlak (30-300 %)
+    "ns_url": "",               # eigen NS-link voor dit vlak (leeg = de gewone NS-link)
+}
+# Voorbeeld voor een 16:9-scherm: links een staand vlak (9:16) voor NS, rechtsboven 16:9 voor posters,
+# rechtsonder de rest voor RSS. 31,6 % van 1920 px = 607 px = 9/16 van 1080 px.
+PRESET_ZONES = [
+    {"enabled": True, "content": "ns", "x": 0.0, "y": 0.0, "w": 31.6, "h": 100.0, "scale": 100, "ns_url": ""},
+    {"enabled": True, "content": "posters", "x": 31.6, "y": 0.0, "w": 68.4, "h": 68.4, "scale": 100, "ns_url": ""},
+    {"enabled": True, "content": "rss", "x": 31.6, "y": 68.4, "w": 68.4, "h": 31.6, "scale": 100, "ns_url": ""},
+    {"enabled": False, "content": "posters", "x": 0.0, "y": 0.0, "w": 50.0, "h": 50.0, "scale": 100, "ns_url": ""},
+]
+
 
 def normalize_feed(entry):
     """Maakt van een feed-instelling (tekstregel of dict) een complete, gecontroleerde dict."""
@@ -63,7 +92,8 @@ def normalize_feed(entry):
     out = dict(FEED_DEFAULTS)
     if isinstance(entry, dict):
         out.update({k: entry[k] for k in entry if k in FEED_DEFAULTS})
-    out["url"] = str(out["url"]).strip()
+    out["url"] = str(out["url"] or "").strip()
+    out["xml"] = str(out["xml"] or "").strip()
     out["enabled"] = bool(out["enabled"])
     if out["image_pos"] not in IMAGE_POSITIONS:
         out["image_pos"] = FEED_DEFAULTS["image_pos"]
@@ -81,14 +111,43 @@ def normalize_feed(entry):
     return out
 
 
+def normalize_zone(entry):
+    """Maakt van een vlak-instelling een complete, gecontroleerde dict."""
+    out = dict(ZONE_DEFAULTS)
+    if isinstance(entry, dict):
+        out.update({k: entry[k] for k in entry if k in ZONE_DEFAULTS})
+    out["enabled"] = bool(out["enabled"])
+    if out["content"] not in ZONE_CONTENT:
+        out["content"] = ZONE_DEFAULTS["content"]
+    for key, lo, hi in (("x", 0, 100), ("y", 0, 100), ("w", 1, 100), ("h", 1, 100), ("scale", 30, 300)):
+        try:
+            out[key] = round(max(lo, min(hi, float(out[key]))), 2)
+        except (TypeError, ValueError):
+            out[key] = ZONE_DEFAULTS[key]
+    out["w"] = round(max(1.0, min(out["w"], 100 - out["x"])), 2)
+    out["h"] = round(max(1.0, min(out["h"], 100 - out["y"])), 2)
+    out["ns_url"] = str(out["ns_url"] or "").strip()
+    return out
+
+
+def feed_key(e):
+    """Sleutel waaronder de items van een feed worden bewaard (verandert mee als de eigen XML verandert)."""
+    if e["xml"]:
+        return "xml:" + hashlib.sha1(e["xml"].encode("utf-8")).hexdigest()[:12] + "|" + e["url"]
+    return e["url"]
+
+
 def feed_entries():
     """Alle actieve feeds met hun indeling, in de volgorde van de instellingen."""
     entries = [normalize_feed(raw) for raw in CONFIG["rss_feeds"]]
-    return [e for e in entries if e["enabled"] and e["url"]]
+    return [e for e in entries if e["enabled"] and (e["url"] or e["xml"])]
 
 
-def feed_urls():
-    return [e["url"] for e in feed_entries()]
+def zone_entries():
+    """Alle actieve vlakken."""
+    zones = [normalize_zone(raw) for raw in CONFIG.get("zones", [])[:MAX_ZONES]]
+    return [z for z in zones if z["enabled"]]
+
 
 CONFIG = {
     "mode": "iframe",           # "iframe" = NS-link tonen, "api" = eigen bord via NS API
@@ -108,11 +167,14 @@ CONFIG = {
     # "portrait_cw" / "portrait_ccw" (de pagina draait het beeld 90 graden rechtsom / linksom)
     "orientation": "landscape",
     # RSS / Media-RSS
-    "rss_feeds": [],            # lijst met feed-links; regels die met # beginnen worden genegeerd
+    "rss_feeds": [],            # lijst met feeds (link en/of eigen XML + indeling)
     "rss_seconds": 15,          # duur per RSS-item
     "rss_max_items": 5,         # max. items per feed
     "rss_refresh_min": 10,      # feeds opnieuw ophalen na zoveel minuten
     "rss_in_rotation": True,    # RSS-items meenemen in de hoofdrotatie (adres "/")
+    # Schermindeling in vlakken
+    "zones_enabled": False,     # True = adres "/" toont de vlakken
+    "zones": [dict(z) for z in PRESET_ZONES],
     # Aan/uit-schema voor de Samsung TV's (via MDC over het netwerk)
     "tv_enabled": False,
     "tvs": [
@@ -129,21 +191,22 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Scherm</title>
 <style>
-/* Alle maten zijn in "u" = 1% van de korte zijde van het scherm, zodat liggend en staand hetzelfde schalen. */
+/* Alle maten zijn in "u" = 1% van de korte zijde van het scherm (bij vlakken: van het vlak), zodat liggend en staand hetzelfde schalen. */
 html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:Arial,Helvetica,sans-serif}
 #stage{position:fixed;left:0;top:0;width:100%;height:100%;--u:10.8px;overflow:hidden}
+.zone{position:absolute;overflow:hidden;background:#000;box-sizing:border-box}
 iframe{border:0;width:100%;height:100%;background:#fff}
 img{width:100%;height:100%;object-fit:contain;background:#000}
 .msg{width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;font-size:calc(4*var(--u));text-align:center;padding:0 5%;box-sizing:border-box}
-#board{width:100%;height:100%;background:#003082;color:#fff;box-sizing:border-box;padding:calc(2*var(--u)) calc(3*var(--u));overflow:hidden}
-#board .hd{display:flex;justify-content:space-between;font-size:calc(5*var(--u));font-weight:bold;color:#ffc917;margin-bottom:calc(2*var(--u))}
-#board table{width:100%;border-collapse:collapse;font-size:calc(4.2*var(--u))}
-#board td{padding:var(--u) calc(.5*var(--u));border-bottom:1px solid rgba(255,255,255,.25)}
-#board .t{color:#ffc917;font-weight:bold;width:9%}
-#board .dl{color:#ff6b6b;width:6%}
-#board .ty{width:12%;opacity:.8}
-#board .tr{width:8%;text-align:right;font-weight:bold}
-#board tr.x td{text-decoration:line-through;opacity:.6}
+.board{width:100%;height:100%;background:#003082;color:#fff;box-sizing:border-box;padding:calc(2*var(--u)) calc(3*var(--u));overflow:hidden}
+.board .hd{display:flex;justify-content:space-between;font-size:calc(5*var(--u));font-weight:bold;color:#ffc917;margin-bottom:calc(2*var(--u))}
+.board table{width:100%;border-collapse:collapse;font-size:calc(4.2*var(--u))}
+.board td{padding:var(--u) calc(.5*var(--u));border-bottom:1px solid rgba(255,255,255,.25)}
+.board .t{color:#ffc917;font-weight:bold;width:9%}
+.board .dl{color:#ff6b6b;width:6%}
+.board .ty{width:12%;opacity:.8}
+.board .tr{width:8%;text-align:right;font-weight:bold}
+.board tr.x td{text-decoration:line-through;opacity:.6}
 .rss{--ts:1;position:relative;display:flex;flex-direction:row;width:100%;height:100%;background:#0b1b3a;color:#fff;box-sizing:border-box;overflow:hidden}
 .rss .pic{flex:0 0 35%;background:#000;display:flex;min-width:0;min-height:0}
 .rss .pic img{min-width:0;min-height:0}
@@ -158,7 +221,8 @@ img{width:100%;height:100%;object-fit:contain;background:#000}
 </style></head>
 <body><div id="stage"></div>
 <script>
-var stage=document.getElementById('stage'), boardTimer=null, shown=null, lastState=null, orient='landscape';
+var stage=document.getElementById('stage'), shown=null, lastState=null, orient='landscape';
+var zoneBoxes=[], zoneIds=[], zoneKey='';
 var m=location.search.match(/[?&]role=(\w+)/), role=m?m[1]:'all';
 var mo=location.search.match(/[?&]orient=(\w+)/), urlOrient=mo?mo[1]:null;
 var ORIENTS={landscape:1,portrait:1,portrait_cw:1,portrait_ccw:1};
@@ -188,13 +252,17 @@ function pt(s){return new Date(s.replace(/([+-]\d\d)(\d\d)$/,'$1:$2'));}
 function two(n){return ('0'+n).slice(-2);}
 function hm(d){return two(d.getHours())+':'+two(d.getMinutes());}
 
-function clearTimers(){ if(boardTimer){clearInterval(boardTimer);boardTimer=null;} }
-function show(el){ stage.innerHTML=''; stage.appendChild(el); }
+function clearTimers(b){ if(b && b._timer){clearInterval(b._timer);b._timer=null;} }
+function show(el,box){ box.innerHTML=''; box.appendChild(el); }
+// Een vlak schaalt op de geometrische middenmaat van breedte en hoogte (zo blijft tekst in een brede strook leesbaar).
+function setUnit(box,scale){
+  var w=box.clientWidth, h=box.clientHeight;
+  box.style.setProperty('--u',(Math.sqrt(w*h)/100*(scale||1))+'px');
+}
 
-function renderBoard(data){
-  var b=document.getElementById('board'); if(!b) return;
+function renderBoard(data,b){
   var deps=(data.payload&&data.payload.departures)||[];
-  var h='<div class="hd"><span>Vertrek Delft</span><span id="clock"></span></div><table>';
+  var h='<div class="hd"><span>Vertrek Delft</span><span class="clock"></span></div><table>';
   for(var i=0;i<Math.min(deps.length,20);i++){
     var d=deps[i], p=pt(d.plannedDateTime), a=d.actualDateTime?pt(d.actualDateTime):p;
     var delay=Math.round((a-p)/60000), track=d.actualTrack||d.plannedTrack||'';
@@ -206,26 +274,30 @@ function renderBoard(data){
   var tb=b.getElementsByTagName('table')[0];            // zoveel rijen als er netjes op het scherm passen
   while(tb.rows.length>1 && b.scrollHeight>b.clientHeight+1) tb.deleteRow(tb.rows.length-1);
 }
-function tick(){var c=document.getElementById('clock'); if(c){var n=new Date(); c.textContent=hm(n)+':'+two(n.getSeconds());}}
-setInterval(tick,1000);
-function refreshBoard(){
-  j('departures.json').then(renderBoard).catch(function(){
-    var b=document.getElementById('board'); if(b&&!b.innerHTML) b.textContent='Geen verbinding met NS';});
+function tick(){
+  var cs=document.getElementsByClassName('clock'), n=new Date(), t=hm(n)+':'+two(n.getSeconds());
+  for(var i=0;i<cs.length;i++) cs[i].textContent=t;
 }
-function showNS(st){
+setInterval(tick,1000);
+function refreshBoard(b){
+  j('departures.json').then(function(d){ renderBoard(d,b); }).catch(function(){
+    if(!b.innerHTML) b.textContent='Geen verbinding met NS';});
+}
+function showNS(st,box){
   if(st.mode==='api'){
-    var b=document.createElement('div'); b.id='board'; show(b); refreshBoard(); boardTimer=setInterval(refreshBoard,20000);
+    var b=document.createElement('div'); b.className='board'; show(b,box); refreshBoard(b);
+    box._timer=setInterval(function(){ refreshBoard(b); },20000);
   } else {
-    var f=document.createElement('iframe'); f.src=st.ns_url; show(f);   // nieuw element = verse pagina
+    var f=document.createElement('iframe'); f.src=st.ns_url; show(f,box);   // nieuw element = verse pagina
   }
 }
-function showPoster(name){
-  var im=document.createElement('img'); im.src='poster/'+encodeURIComponent(name); show(im);
+function showPoster(name,box){
+  var im=document.createElement('img'); im.src='poster/'+encodeURIComponent(name); show(im,box);
 }
-function showRss(st){
+function showRss(st,box){
   var L=st.layout||{}, pos=L.image_pos||'auto', size=L.image_size||35, fit=L.image_fit||'contain';
   var hasImg=!!st.image && pos!=='none';
-  if(pos==='auto') pos=(stage.className==='portrait')?'top':'left';
+  if(pos==='auto') pos=(box.clientHeight>box.clientWidth)?'top':'left';
   var w=document.createElement('div'); w.className='rss'+(hasImg&&pos==='background'?' bg':'');
   w.style.setProperty('--ts',(L.text_size||100)/100);
   var dir={left:'row',right:'row-reverse',top:'column',bottom:'column-reverse'}[pos];
@@ -239,22 +311,46 @@ function showRss(st){
   var t=document.createElement('div'); t.className='txt'; t.style.textAlign=L.text_align||'left';
   function add(flag,cls,text){ if(flag===false||!text) return; var e=document.createElement('div'); e.className=cls; e.textContent=text; t.appendChild(e); }
   add(L.show_source,'src',st.source); add(L.show_title,'ttl',st.title); add(L.show_text,'body',st.text); add(L.show_date,'dt',st.date);
-  w.appendChild(t); show(w);
+  w.appendChild(t); show(w,box);
   var body=t.querySelector('.body');                    // te lange tekst: lettertype stapsgewijs verkleinen
   if(body){ var s=1; while(t.scrollHeight>t.clientHeight+1 && s>0.45){ s-=0.07; body.style.fontSize='calc('+(3.8*s).toFixed(2)+' * var(--u) * var(--ts))'; } }
 }
+// Toont één "slide" in een vak (het hele scherm of een vlak).
+function renderIn(st,box){
+  clearTimers(box);
+  if(box!==stage) setUnit(box,box._scale);
+  if(st.type==='ns') showNS(st,box);
+  else if(st.type==='poster') showPoster(st.name,box);
+  else if(st.type==='rss') showRss(st,box);
+  else { var d=document.createElement('div'); d.className='msg'; d.textContent=st.msg||'Geen inhoud'; show(d,box); }
+}
+// Vlakken: elk vlak heeft zijn eigen inhoud en wisselt los van de andere vlakken.
+function renderZones(st,force){
+  var key=JSON.stringify(st.zones.map(function(z){return [z.x,z.y,z.w,z.h,z.scale];}));
+  if(force||key!==zoneKey){
+    clearTimers(stage); zoneBoxes.forEach(clearTimers);
+    stage.innerHTML=''; zoneBoxes=[]; zoneIds=[]; zoneKey=key;
+    st.zones.forEach(function(z){
+      var b=document.createElement('div'); b.className='zone';
+      b.style.left=z.x+'%'; b.style.top=z.y+'%'; b.style.width=z.w+'%'; b.style.height=z.h+'%';
+      b._scale=(z.scale||100)/100; stage.appendChild(b); zoneBoxes.push(b);
+    });
+  }
+  st.zones.forEach(function(z,i){
+    if(zoneBoxes[i] && zoneIds[i]!==z.state.id){ zoneIds[i]=z.state.id; renderIn(z.state,zoneBoxes[i]); }
+  });
+}
 function render(st){
-  clearTimers();
-  if(st.type==='ns') showNS(st);
-  else if(st.type==='poster') showPoster(st.name);
-  else if(st.type==='rss') showRss(st);
-  else { var d=document.createElement('div'); d.className='msg'; d.textContent=st.msg||'Geen inhoud'; show(d); }
+  if(st.type==='zones'){ renderZones(st,true); return; }
+  zoneBoxes.forEach(clearTimers); zoneBoxes=[]; zoneIds=[]; zoneKey='';
+  renderIn(st,stage);
 }
 // De server bepaalt wat er nu getoond wordt, zodat meerdere TV's altijd precies gelijk lopen.
 function poll(){
   j('state.json?role='+role).then(function(st){
     setOrient(urlOrient||st.orientation||'landscape');
-    if(st.id!==shown){ shown=st.id; lastState=st; render(st); }
+    if(st.type==='zones'){ lastState=st; shown=st.id; renderZones(st,false); }
+    else if(st.id!==shown){ shown=st.id; lastState=st; render(st); }
   }).catch(function(){}).then(function(){ setTimeout(poll,1000); });
 }
 poll();
@@ -391,6 +487,35 @@ def is_media_description(el):
     return ""
 
 
+def parse_xml_text(text, base_url=""):
+    """Leest zelf ingevoerde/geplakte XML. De XML-declaratie (met encoding) wordt genegeerd,
+    omdat de tekst hier al als gewone tekst binnenkomt. De link (indien ingevuld) dient als basis
+    voor afbeeldingen met een relatief adres."""
+    text = text.lstrip("\ufeff \t\r\n")
+    text = re.sub(r"^<\?xml[^>]*\?>", "", text).lstrip()
+    return parse_feed(text.encode("utf-8"), base_url)
+
+
+def decode_xml(data):
+    """Zet de ruwe bytes van een feed om naar tekst, op basis van de encoding in de XML-declaratie."""
+    m = re.match(rb"\s*<\?xml[^>]*encoding=[\"']([\w.-]+)", data)
+    candidates = ([m.group(1).decode("ascii")] if m else []) + ["utf-8", "latin-1"]
+    for enc in candidates:
+        try:
+            return data.decode(enc).lstrip("\ufeff")
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("latin-1")
+
+
+def fetch_raw(url):
+    """Haalt de feed op als tekst (om te kunnen bewerken)."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = r.read(5_000_000)
+    return decode_xml(data)
+
+
 def fetch_feed(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=10) as r:
@@ -398,6 +523,11 @@ def fetch_feed(url):
     return parse_feed(data, url)
 
 
+def load_feed(entry):
+    """Items van één feed: uit de eigen XML als die is ingevuld, anders van de link."""
+    if entry["xml"]:
+        return parse_xml_text(entry["xml"], entry["url"])
+    return fetch_feed(entry["url"])
 
 
 class RssFetcher:
@@ -438,12 +568,13 @@ class RssFetcher:
 
     def fetch_all(self):
         result = {}
-        for u in feed_urls():
+        for e in feed_entries():
+            key = feed_key(e)
             try:
-                result[u] = fetch_feed(u)
-            except Exception as e:
-                print("RSS-fout bij", u, "->", e)
-                result[u] = self.per_feed.get(u, [])       # oude items blijven staan
+                result[key] = load_feed(e)
+            except Exception as ex:
+                print("RSS-fout bij", e["url"] or "eigen XML", "->", ex)
+                result[key] = self.per_feed.get(key, [])      # oude items blijven staan
         allowed = {it["image_src"] for items in result.values() for it in items if it["image_src"]}
         with self.lock:
             self.per_feed, self.allowed = result, allowed
@@ -461,8 +592,8 @@ class RssFetcher:
         n = max(1, int(CONFIG["rss_max_items"]))
         out = []
         for e in feed_entries():
-            layout = {k: v for k, v in e.items() if k not in ("url", "enabled")}
-            for it in per_feed.get(e["url"], [])[:n]:
+            layout = {k: v for k, v in e.items() if k not in ("url", "xml", "enabled")}
+            for it in per_feed.get(feed_key(e), [])[:n]:
                 out.append(dict(it, layout=layout))
         return out
 
@@ -540,9 +671,9 @@ def slide_dict(base, sid, kind, payload):
     }
 
 
-def _current_state(role="all", now=None):
+def _current_state(role="all", now=None, ns_url=None):
     now = time.time() if now is None else now
-    base = {"mode": CONFIG["mode"], "ns_url": CONFIG["ns_url"]}
+    base = {"mode": CONFIG["mode"], "ns_url": ns_url or CONFIG["ns_url"]}
     ns_s = max(1, int(CONFIG["ns_seconds"]))
     ps = max(1, int(CONFIG["poster_seconds"]))
     rs = max(1, int(CONFIG["rss_seconds"]))
@@ -555,7 +686,7 @@ def _current_state(role="all", now=None):
     if role == "posters":
         seq, msg = posters, "Geen posters gevonden"
     elif role == "rss":
-        seq, msg = rss_items, "Geen RSS-items (feed-links ingevuld en bereikbaar?)"
+        seq, msg = rss_items, "Geen RSS-items (feed-link of XML ingevuld en bereikbaar?)"
     elif role == "content":
         seq, msg = interleave(posters, rss_items), "Geen posters of RSS-items gevonden"
     else:                                              # "all"
@@ -577,7 +708,18 @@ def _current_state(role="all", now=None):
 
 
 def current_state(role="all", now=None):
-    out = _current_state(role, now)
+    now = time.time() if now is None else now
+    if role == "zones" or (role == "all" and CONFIG.get("zones_enabled")):
+        zones = zone_entries()
+        if zones:
+            out = {"id": "zones", "type": "zones", "zones": [
+                {"x": z["x"], "y": z["y"], "w": z["w"], "h": z["h"], "scale": z["scale"],
+                 "state": _current_state(z["content"], now, z["ns_url"] or None)}
+                for z in zones]}
+        else:
+            out = {"id": "none-zones", "type": "none", "msg": "Geen vlakken ingesteld"}
+    else:
+        out = _current_state(role, now)
     out["orientation"] = CONFIG.get("orientation", "landscape")
     return out
 
@@ -777,7 +919,9 @@ def save_settings():
 
 def address_help():
     base = f"http://{local_ip()}:{CONFIG['port']}"
-    return (f"Voer in op de TV('s) (URL Launcher):  {base}\n"
+    zones = "  (toont de vlakken)" if CONFIG.get("zones_enabled") else ""
+    return (f"Voer in op de TV('s) (URL Launcher):  {base}{zones}\n"
+            f"Altijd de vlakken:  /?role=zones\n"
             f"Losse rollen:  /?role=ns   /?role=posters   /?role=rss   /?role=content\n"
             f"Andere schermstand voor één TV:  voeg &orient=portrait_cw (of portrait_ccw / portrait / landscape) toe")
 
@@ -835,8 +979,10 @@ def run_gui():
 
     tab1 = scroll_tab("Weergave")
     tab2 = scroll_tab("RSS-feeds")
+    tabz = scroll_tab("Vlakken")
     tab3 = scroll_tab("TV's aan/uit")
     tab1.columnconfigure(1, weight=1)
+    tabz.columnconfigure(0, weight=1)
 
     v = {
         "ns_seconds": tk.IntVar(value=CONFIG["ns_seconds"]),
@@ -853,6 +999,7 @@ def run_gui():
         "rss_max_items": tk.IntVar(value=CONFIG["rss_max_items"]),
         "rss_refresh_min": tk.IntVar(value=CONFIG["rss_refresh_min"]),
         "rss_in_rotation": tk.BooleanVar(value=CONFIG["rss_in_rotation"]),
+        "zones_enabled": tk.BooleanVar(value=CONFIG.get("zones_enabled", False)),
         "tv_enabled": tk.BooleanVar(value=CONFIG["tv_enabled"]),
         "tv_on": tk.StringVar(value=CONFIG["tv_on"]),
         "tv_off": tk.StringVar(value=CONFIG["tv_off"]),
@@ -955,6 +1102,19 @@ def run_gui():
     ttk.Label(ep, text="Tonen:").grid(row=7, column=0, sticky="w")
     show_frame.grid(row=7, column=1, columnspan=2, sticky="w")
 
+    # eigen XML: als hier iets staat, wordt deze XML gebruikt in plaats van de link
+    ttk.Label(ep, text="Eigen XML (ingevuld = deze XML gebruiken i.p.v. de link; leeg = link gebruiken):",
+              wraplength=380, justify="left").grid(row=8, column=0, columnspan=3, sticky="w", pady=(8, 0))
+    xml_frame = ttk.Frame(ep)
+    xml_frame.grid(row=9, column=0, columnspan=3, sticky="nsew", pady=2)
+    xml_text = tk.Text(xml_frame, height=9, width=52, wrap="none", undo=True, font="TkFixedFont")
+    xml_sb = ttk.Scrollbar(xml_frame, orient="vertical", command=xml_text.yview)
+    xml_text.configure(yscrollcommand=xml_sb.set)
+    xml_text.pack(side="left", fill="both", expand=True)
+    xml_sb.pack(side="right", fill="y")
+    xml_btns = ttk.Frame(ep)
+    xml_btns.grid(row=10, column=0, columnspan=3, sticky="w", pady=2)
+
     # rechts: schematisch voorbeeld van de indeling
     S = 200                                             # zijde van het voorbeeldvlak in pixels
     k = S / 256
@@ -1013,7 +1173,10 @@ def run_gui():
             y += h + 3 * k
 
     def list_text(f):
-        return ("✓ " if f["enabled"] else "✗ ") + (f["url"] or "(nieuwe feed)")
+        name = f["url"] or ("(eigen XML)" if f["xml"] else "(nieuwe feed)")
+        if f["xml"] and f["url"]:
+            name += " [XML]"
+        return ("✓ " if f["enabled"] else "✗ ") + name
 
     def refresh_list():
         lb.delete(0, "end")
@@ -1033,8 +1196,10 @@ def run_gui():
         fv["image_fit"].set(to_label(FIT_LABELS, f["image_fit"]))
         fv["text_size"].set(f["text_size"])
         fv["text_align"].set(to_label(ALIGN_LABELS, f["text_align"]))
-        for k in ("show_source", "show_title", "show_text", "show_date"):
-            fv[k].set(f[k])
+        for key in ("show_source", "show_title", "show_text", "show_date"):
+            fv[key].set(f[key])
+        xml_text.delete("1.0", "end")
+        xml_text.insert("1.0", f["xml"])
         sel["loading"] = False
         draw_preview()
 
@@ -1049,10 +1214,11 @@ def run_gui():
             return
         try:                                            # tijdens het typen kan een getalveld even leeg zijn
             raw = {"url": fv["url"].get(), "enabled": fv["enabled"].get(),
+                   "xml": xml_text.get("1.0", "end-1c"),
                    "image_pos": to_value(POS_LABELS, fv["image_pos"].get()), "image_size": fv["image_size"].get(),
                    "image_fit": to_value(FIT_LABELS, fv["image_fit"].get()), "text_size": fv["text_size"].get(),
                    "text_align": to_value(ALIGN_LABELS, fv["text_align"].get()),
-                   **{k: fv[k].get() for k in ("show_source", "show_title", "show_text", "show_date")}}
+                   **{key: fv[key].get() for key in ("show_source", "show_title", "show_text", "show_date")}}
         except tk.TclError:
             return
         feeds[sel["i"]] = normalize_feed(raw)
@@ -1063,6 +1229,36 @@ def run_gui():
         var.trace_add("write", on_change)
     lb.bind("<<ListboxSelect>>", on_select)
     v["orientation"].trace_add("write", draw_preview)
+
+    # wijzigingen in het XML-vak (na een korte pauze, zodat een plak-actie eerst is verwerkt)
+    def xml_changed(_event=None):
+        root.after(60, on_change)
+    for ev in ("<KeyRelease>", "<FocusOut>", "<<Paste>>", "<<Cut>>"):
+        xml_text.bind(ev, xml_changed)
+
+    def xml_from_link():
+        if sel["i"] is None or sel["i"] >= len(feeds):
+            messagebox.showinfo("XML ophalen", "Voeg eerst een feed toe (knop Toevoegen) en vul de feed-link in.")
+            return
+        url = fv["url"].get().strip()
+        if not url:
+            messagebox.showinfo("XML ophalen", "Vul eerst de feed-link in.")
+            return
+        try:
+            text = fetch_raw(url)
+        except Exception as e:
+            messagebox.showerror("XML ophalen", f"Kon de feed niet ophalen:\n{e}")
+            return
+        xml_text.delete("1.0", "end")
+        xml_text.insert("1.0", text)
+        on_change()
+
+    def xml_clear():
+        xml_text.delete("1.0", "end")
+        on_change()
+
+    ttk.Button(xml_btns, text="XML ophalen van de link", command=lambda: xml_from_link()).pack(side="left")
+    ttk.Button(xml_btns, text="XML wissen", command=lambda: xml_clear()).pack(side="left", padx=4)
 
     def add_feed():
         feeds.append(normalize_feed({}))
@@ -1112,6 +1308,100 @@ def run_gui():
         lb.selection_set(0)
     load_sel()
 
+    # --- Vlakken (schermindeling)
+    ZONE_LABELS = [("NS-vertrektijden", "ns"), ("Posters", "posters"), ("RSS-items", "rss"),
+                   ("Posters + RSS door elkaar", "content"), ("NS + posters + RSS afwisselend", "all")]
+    ZONE_SHORT = {"ns": "NS", "posters": "Posters", "rss": "RSS", "content": "Posters+RSS", "all": "Alles"}
+    ZONE_COLORS = {"ns": "#003082", "posters": "#1478be", "rss": "#2a6f4f", "content": "#8a5a00", "all": "#6a3d8f"}
+
+    zones_cfg = [normalize_zone(z) for z in CONFIG.get("zones", [])][:MAX_ZONES]
+    while len(zones_cfg) < MAX_ZONES:
+        zones_cfg.append(normalize_zone(PRESET_ZONES[-1]))
+    zone_vars = [{"enabled": tk.BooleanVar(value=z["enabled"]),
+                  "content": tk.StringVar(value=to_label(ZONE_LABELS, z["content"])),
+                  "x": tk.DoubleVar(value=z["x"]), "y": tk.DoubleVar(value=z["y"]),
+                  "w": tk.DoubleVar(value=z["w"]), "h": tk.DoubleVar(value=z["h"]),
+                  "scale": tk.IntVar(value=int(z["scale"])),
+                  "ns_url": tk.StringVar(value=z["ns_url"])} for z in zones_cfg]
+
+    zf = ttk.LabelFrame(tabz, text="Scherm opdelen in vlakken")
+    zf.grid(row=0, column=0, sticky="ew", **pad)
+    zf.columnconfigure(0, weight=1)
+    ttk.Checkbutton(zf, text="Vlakken gebruiken (het adres zonder ?role= toont dan de vlakken; "
+                             "los kan altijd met /?role=zones)",
+                    variable=v["zones_enabled"]).grid(row=0, column=0, sticky="w", padx=6, pady=2)
+    ttk.Label(zf, text="Positie en afmeting zijn percentages van het scherm, gemeten zoals je het beeld ziet "
+                       "(ook bij een staande schermstand). Elk vlak wisselt zijn eigen inhoud, los van de andere vlakken.",
+              wraplength=520, justify="left").grid(row=1, column=0, sticky="w", padx=6, pady=2)
+
+    for i, zvars in enumerate(zone_vars):
+        zr = ttk.LabelFrame(zf, text=f"Vlak {i + 1}")
+        zr.grid(row=2 + i, column=0, sticky="ew", padx=6, pady=3)
+        top = ttk.Frame(zr)
+        top.pack(fill="x", padx=4, pady=2)
+        ttk.Checkbutton(top, text="Gebruiken", variable=zvars["enabled"]).pack(side="left")
+        ttk.Label(top, text="Inhoud:").pack(side="left", padx=(10, 2))
+        ttk.Combobox(top, textvariable=zvars["content"], values=[l for l, _ in ZONE_LABELS],
+                     state="readonly", width=32).pack(side="left")
+        nums = ttk.Frame(zr)
+        nums.pack(fill="x", padx=4, pady=2)
+        for label, key, lo, hi, inc in [("Links %", "x", 0, 100, 0.5), ("Boven %", "y", 0, 100, 0.5),
+                                        ("Breedte %", "w", 1, 100, 0.5), ("Hoogte %", "h", 1, 100, 0.5),
+                                        ("Tekstschaal %", "scale", 30, 300, 10)]:
+            ttk.Label(nums, text=label).pack(side="left", padx=(0, 2))
+            ttk.Spinbox(nums, from_=lo, to=hi, increment=inc, textvariable=zvars[key],
+                        width=6).pack(side="left", padx=(0, 8))
+        nsr = ttk.Frame(zr)
+        nsr.pack(fill="x", padx=4, pady=(0, 3))
+        ttk.Label(nsr, text="Eigen NS-link voor dit vlak (leeg = gewone NS-link):").pack(side="left")
+        ttk.Entry(nsr, textvariable=zvars["ns_url"]).pack(side="left", fill="x", expand=True, padx=4)
+
+    ZP = 320                                            # zijde van het voorbeeldvlak in pixels
+    zpv = tk.Canvas(zf, width=ZP, height=ZP, bg="#222222", highlightthickness=0)
+    zpv.grid(row=2 + MAX_ZONES, column=0, pady=6)
+
+    def draw_zones(*_):
+        zpv.delete("all")
+        portrait = v["orientation"].get() != "landscape"
+        W, H = (ZP * 9 / 16, ZP) if portrait else (ZP, ZP * 9 / 16)
+        ox, oy = (ZP - W) / 2, (ZP - H) / 2
+        zpv.create_rectangle(ox, oy, ox + W, oy + H, fill="#000000", outline="#888888")
+        for i, zvars in enumerate(zone_vars):
+            try:                                        # tijdens het typen kan een getalveld even leeg zijn
+                if not zvars["enabled"].get():
+                    continue
+                z = normalize_zone({"x": zvars["x"].get(), "y": zvars["y"].get(), "w": zvars["w"].get(),
+                                    "h": zvars["h"].get(), "scale": zvars["scale"].get(),
+                                    "content": to_value(ZONE_LABELS, zvars["content"].get())})
+            except tk.TclError:
+                continue
+            x0, y0 = ox + W * z["x"] / 100, oy + H * z["y"] / 100
+            x1, y1 = x0 + W * z["w"] / 100, y0 + H * z["h"] / 100
+            zpv.create_rectangle(x0, y0, x1, y1, fill=ZONE_COLORS[z["content"]], outline="#ffffff")
+            zpv.create_text((x0 + x1) / 2, (y0 + y1) / 2, fill="white", font=("TkDefaultFont", 8),
+                            text=f"{i + 1}: {ZONE_SHORT[z['content']]}")
+
+    for zvars in zone_vars:
+        for var in zvars.values():
+            var.trace_add("write", draw_zones)
+    v["orientation"].trace_add("write", draw_zones)
+
+    def zones_preset():
+        for zvars, z in zip(zone_vars, PRESET_ZONES):
+            z = normalize_zone(z)
+            zvars["enabled"].set(z["enabled"])
+            zvars["content"].set(to_label(ZONE_LABELS, z["content"]))
+            for key in ("x", "y", "w", "h"):
+                zvars[key].set(z[key])
+            zvars["scale"].set(int(z["scale"]))
+            zvars["ns_url"].set(z["ns_url"])
+        v["zones_enabled"].set(True)
+        draw_zones()
+
+    ttk.Button(zf, text="Voorbeeld laden: NS links (staand), posters rechtsboven, RSS rechtsonder (16:9-scherm)",
+               command=zones_preset).grid(row=3 + MAX_ZONES, column=0, pady=(0, 6))
+    draw_zones()
+
     # --- TV's aan/uit
     tv = ttk.LabelFrame(tab3, text="Samsung TV's automatisch aan/uit (via netwerk, MDC)")
     tv.grid(row=11, column=0, columnspan=3, sticky="ew", **pad)
@@ -1153,16 +1443,23 @@ def run_gui():
                 poster_folder=v["poster_folder"].get().strip(), alternate=v["alternate"].get(),
                 mode=v["mode"].get(), ns_url=v["ns_url"].get().strip(), api_key=v["api_key"].get().strip(),
                 station=v["station"].get().strip() or "DT", port=v["port"].get(),
-                rss_feeds=[normalize_feed(f) for f in feeds if f["url"].strip()],
+                rss_feeds=[normalize_feed(f) for f in feeds if f["url"].strip() or f["xml"].strip()],
                 rss_seconds=max(1, v["rss_seconds"].get()), rss_max_items=max(1, v["rss_max_items"].get()),
                 rss_refresh_min=max(1, v["rss_refresh_min"].get()), rss_in_rotation=v["rss_in_rotation"].get(),
+                zones_enabled=v["zones_enabled"].get(),
+                zones=[normalize_zone({"enabled": z["enabled"].get(),
+                                       "content": to_value(ZONE_LABELS, z["content"].get()),
+                                       "x": z["x"].get(), "y": z["y"].get(), "w": z["w"].get(), "h": z["h"].get(),
+                                       "scale": z["scale"].get(), "ns_url": z["ns_url"].get()})
+                       for z in zone_vars],
                 orientation=v["orientation"].get())
         except tk.TclError:
-            messagebox.showwarning("Instellingen", "Controleer de getallen (duur, aantallen, scherm-ID en poort).")
+            messagebox.showwarning("Instellingen",
+                                   "Controleer de getallen (duur, aantallen, vlak-afmetingen, scherm-ID en poort).")
             return False
         save_settings()
         if rss.running:
-            rss.refresh_now()                      # nieuwe feed-links direct ophalen
+            rss.refresh_now()                      # nieuwe feed-links/XML direct ophalen
         return True
 
     def tv_test(on):
@@ -1184,14 +1481,15 @@ def run_gui():
         if not apply():
             return
         lines = []
-        for u in feed_urls():
+        for e in feed_entries():
+            label = (e["url"] or "(eigen XML)") + (" [eigen XML]" if e["xml"] and e["url"] else "")
             try:
-                items = fetch_feed(u)
+                items = load_feed(e)
                 n_img = sum(1 for it in items if it["image_src"])
-                lines.append(f"{u}\n   → {len(items)} items, {n_img} met afbeelding")
-            except Exception as e:
-                lines.append(f"{u}\n   → FOUT: {e}")
-        messagebox.showinfo("RSS-test", "\n".join(lines) or "Geen feed-links ingevuld.")
+                lines.append(f"{label}\n   → {len(items)} items, {n_img} met afbeelding")
+            except Exception as ex:
+                lines.append(f"{label}\n   → FOUT: {ex}")
+        messagebox.showinfo("RSS-test", "\n".join(lines) or "Geen feed-links of XML ingevuld.")
 
     ttk.Button(rs2, text="Test feeds", command=rss_test).pack(side="left", padx=12)
 
