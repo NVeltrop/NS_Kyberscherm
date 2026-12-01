@@ -5,7 +5,11 @@ import subprocess
 import time
 import os
 import sys
-
+# Welke monitor gebruiken?
+# 0 = hoofdmonitor
+# 1 = tweede monitor
+# 2 = derde monitor, enz.
+MONITOR_INDEX = 1
 
 # ============================================================
 # INSTELLINGEN
